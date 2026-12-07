@@ -4,16 +4,21 @@ cd "$(dirname "$0")"
 
 export MESH_VNC_PORT="${MESH_VNC_PORT:-6080}"
 export MESH_VNC_SOCK_DIR="${MESH_VNC_SOCK_DIR:-/tmp/mesh-vnc-$(id -u)}"
+export MESH_LOG_DIR="${MESH_LOG_DIR:-/tmp/mesh-logs-$(id -u)}"
 
-mkdir -p "$MESH_VNC_SOCK_DIR"
-chmod 700 "$MESH_VNC_SOCK_DIR"
-rm -f "$MESH_VNC_SOCK_DIR"/* 2>/dev/null || true
+if [ -L "$MESH_VNC_SOCK_DIR" ] || [ -L "$MESH_LOG_DIR" ]; then
+  echo "Fail-closed: refusing symlink runtime directory" >&2
+  exit 1
+fi
+mkdir -p "$MESH_VNC_SOCK_DIR" "$MESH_LOG_DIR"
+chmod 700 "$MESH_VNC_SOCK_DIR" "$MESH_LOG_DIR"
+rm -f "${MESH_VNC_SOCK_DIR:?}"/* 2>/dev/null || true
 
 PIDS=()
 cleanup() {
   pkill -9 -f "/app/servoshell" 2>/dev/null || true
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-  rm -f "$MESH_VNC_SOCK_DIR"/* 2>/dev/null || true
+  rm -f "${MESH_VNC_SOCK_DIR:?}"/* 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -23,15 +28,15 @@ PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" websockify \
   --web="$PWD/novnc" \
   --token-plugin=vnc_token_plugin.SafeUnixSocketDirectory \
   --token-source="$MESH_VNC_SOCK_DIR" \
-  "127.0.0.1:${MESH_VNC_PORT}" >/tmp/mesh-websockify.log 2>&1 &
+  "127.0.0.1:${MESH_VNC_PORT}" >"$MESH_LOG_DIR/mesh-websockify.log" 2>&1 &
 PIDS+=($!)
 
 if [ -x "$PWD/nym-socks5-client" ]; then
-  ./nym-socks5-client run --id mesh-nym >/tmp/nym.log 2>&1 &
+  ./nym-socks5-client run --id mesh-nym >"$MESH_LOG_DIR/nym.log" 2>&1 &
   PIDS+=($!)
 fi
 
-python3 mesh-router.py >/tmp/mesh-router.log 2>&1 &
+python3 mesh-router.py >"$MESH_LOG_DIR/mesh-router.log" 2>&1 &
 PIDS+=($!)
 python3 mesh-scrubber.py >/dev/null 2>&1 &
 PIDS+=($!)

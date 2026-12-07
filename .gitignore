@@ -5,6 +5,7 @@
 !README.md
 !server.py
 !ui.html
+!ui.js
 !mesh-run.sh
 !mesh-prefs.json
 !fonts.conf

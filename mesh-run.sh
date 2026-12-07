@@ -30,6 +30,16 @@ case "$DISP" in
   ''|*[!0-9]*) echo "Invalid display number: $DISP"; exit 1 ;;
 esac
 
+# Fail-closed sandbox enforcement: only allow ROUTE=0 when explicitly opted in via environment.
+if [ "$ROUTE" != "1" ]; then
+  if [ "$ROUTE" = "0" ] && [ "${MESH_ALLOW_UNSAFE_DIRECT_ROUTE:-0}" = "1" ]; then
+    echo "WARNING: Running without network sandbox (MESH_ALLOW_UNSAFE_DIRECT_ROUTE=1)" >&2
+  else
+    echo "Fail-closed: disabling network sandbox (MESH_ROUTE=${ROUTE}) requires MESH_ALLOW_UNSAFE_DIRECT_ROUTE=1" >&2
+    exit 1
+  fi
+fi
+
 # Fail-closed proxy enforcement: never bypass mesh-router.py (:4446) onto raw i2pd (:4444),
 # because :4444 lacks private/LAN IP filtering and clearnet Nym routing.
 if [ "$ROUTE" = "1" ]; then
@@ -169,7 +179,7 @@ INNER_CMD='
   done
   exec /app/servoshell -b "$@"
 '
-if [ "$ROUTE" = "0" ]; then
+if [ "$ROUTE" = "0" ] && [ "${MESH_ALLOW_UNSAFE_DIRECT_ROUTE:-0}" = "1" ]; then
   NET_FLAGS=()
   PROXY_ARGS=()
   INNER_CMD='exec /app/servoshell -b "$@"'

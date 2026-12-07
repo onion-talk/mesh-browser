@@ -35,6 +35,7 @@ ALLOWED_ORIGINS = {
 }
 STATIC_ALLOWLIST = {
     "/ui.html": ("ui.html", "text/html; charset=utf-8"),
+    "/ui.js": ("ui.js", "application/javascript; charset=utf-8"),
     "/mesh-logo.png": ("mesh-logo.png", "image/png"),
     "/mesh-logo-64.png": ("mesh-logo-64.png", "image/png"),
 }
@@ -229,7 +230,9 @@ def launch_tab(url, tab, disp=None, vnc_token=None):
         env["MESH_FINGERPRINT"] = "1" if config["fingerprint"] else "0"
         env["MESH_ISOLATE"] = "1" if config["isolate"] else "0"
         env["MESH_ERASE"] = "1" if config["erase"] else "0"
-        env["MESH_ROUTE"] = "1" if config["route"] else "0"
+        # Network sandbox routing is immutable via HTTP API (fail-closed)
+        config["route"] = True
+        env["MESH_ROUTE"] = "1"
         env["MESH_VNC_SOCK"] = vnc_sock
         env["MESH_XAUTH"] = xauth_path
 
@@ -277,6 +280,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+
+    def _valid_boot_fetch(self) -> bool:
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        ref = (self.headers.get("Referer") or "").strip()
+        if ref:
+            rp = urlparse(ref)
+            ref_origin = f"{rp.scheme}://{rp.netloc}" if rp.scheme and rp.netloc else ""
+            if ref_origin not in ALLOWED_ORIGINS:
+                return False
+        return True
+
+    def _serve_boot_js(self):
+        if not self._valid_boot_fetch():
+            self._send_json(403, {"error": "forbidden cross-site boot script request"})
+            return
+        data = (
+            f"window.__MESH_TOKEN__={json.dumps(SESSION_TOKEN)};\n"
+            f"window.__MESH_VNC_PORT__={VNC_WEB_PORT};\n"
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/javascript; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _send_json(self, code, payload, origin=None):
         body = json.dumps(payload).encode("utf-8")
@@ -304,15 +337,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         with open(full_path, "rb") as f:
             data = f.read()
-        if rel_name == "ui.html":
-            boot = (
-                f'<script>window.__MESH_TOKEN__={json.dumps(SESSION_TOKEN)};'
-                f'window.__MESH_VNC_PORT__={VNC_WEB_PORT};</script>'
-            ).encode()
-            if b"</head>" in data:
-                data = data.replace(b"</head>", boot + b"\n</head>", 1)
-            else:
-                data = boot + data
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -323,7 +347,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f"default-src 'self'; "
                 f"img-src 'self' data:; "
                 f"style-src 'self' 'unsafe-inline'; "
-                f"script-src 'self' 'unsafe-inline'; "
+                f"script-src 'self'; "
                 f"connect-src 'self'; "
                 f"frame-src http://127.0.0.1:{VNC_WEB_PORT} http://localhost:{VNC_WEB_PORT}; "
                 f"object-src 'none'; base-uri 'none'"
@@ -380,6 +404,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         parsed = urlparse(self.path)
+        if parsed.path == "/boot.js":
+            self._serve_boot_js()
+            return
         if parsed.path.startswith("/api/"):
             self.send_response(405)
             self._send_security_headers()
@@ -397,6 +424,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         parsed = urlparse(self.path)
+        if parsed.path == "/boot.js":
+            self._serve_boot_js()
+            return
         if parsed.path == "/api/status":
             if not self._valid_csrf():
                 self._send_json(403, {"error": "missing or invalid session token"}, origin)
@@ -508,16 +538,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
 
         elif path == "/api/config":
+            pref = params.get("pref", [None])[0]
+            val = params.get("val", [None])[0]
+            val_norm = val.strip().lower() if isinstance(val, str) else None
+            if pref == "route" and val_norm is not None and val_norm not in ("1", "true"):
+                config["route"] = True
+                self._send_json(
+                    403,
+                    {"error": "disabling network sandbox via HTTP API is prohibited"},
+                    origin,
+                )
+                return
+
             changed = False
             level = params.get("level", [None])[0]
             if level in ("standard", "safer", "safest") and config["level"] != level:
                 config["level"] = level
                 changed = True
 
-            pref = params.get("pref", [None])[0]
-            val = params.get("val", [None])[0]
-            if pref in config and pref != "level" and val in ("0", "1", "true", "false"):
-                new_val = val in ("1", "true")
+            if pref in config and pref not in ("level", "route") and val_norm in ("0", "1", "true", "false"):
+                new_val = val_norm in ("1", "true")
                 if config[pref] != new_val:
                     config[pref] = new_val
                     changed = True

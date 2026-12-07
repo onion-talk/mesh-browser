@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import socketserver
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -188,16 +189,170 @@ class MeshSecurityAndRouterTests(unittest.TestCase):
         self.assertEqual(r.status, 403)
         conn.close()
 
-    def test_csrf_and_method_enforcement(self):
-        # 1. Fetch UI to extract session token
+    def _fetch_session_token(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
-        conn.request("GET", "/")
-        r = conn.getresponse()
-        html = r.read().decode("utf-8")
-        self.assertEqual(r.status, 200)
-        m = re.search(r'window\.__MESH_TOKEN__="([^"]+)"', html)
-        self.assertIsNotNone(m)
-        tok = m.group(1)
+        try:
+            conn.request("GET", "/boot.js")
+            r = conn.getresponse()
+            body = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("application/javascript", r.getheader("Content-Type") or "")
+            self.assertIn("no-store", r.getheader("Cache-Control") or "")
+            self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(r.getheader("Cross-Origin-Resource-Policy"), "same-origin")
+            m = re.search(r'window\.__MESH_TOKEN__="([^"]+)"', body)
+            self.assertIsNotNone(m)
+            return m.group(1)
+        finally:
+            conn.close()
+
+    def test_csp_forbids_unsafe_inline_scripts(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
+        try:
+            conn.request("GET", "/")
+            r = conn.getresponse()
+            html = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            csp = r.getheader("Content-Security-Policy") or ""
+            m = re.search(r"script-src\s+([^;]+)", csp)
+            self.assertIsNotNone(m, f"Missing script-src in CSP: {csp}")
+            script_src = m.group(1)
+            self.assertNotIn("unsafe-inline", script_src)
+            self.assertIn("'self'", script_src)
+            self.assertIn('<script src="/boot.js"></script>', html)
+            self.assertIn('<script src="/ui.js"></script>', html)
+            self.assertIsNone(re.search(r"<script(?:\s+[^>]*)?>(?!\s*</script>)", html, re.IGNORECASE))
+            self.assertIsNone(re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE))
+        finally:
+            conn.close()
+
+        # Verify /ui.js static script is served cleanly
+        conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
+        try:
+            conn.request("GET", "/ui.js")
+            r = conn.getresponse()
+            body = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("application/javascript", r.getheader("Content-Type") or "")
+            self.assertIn("MESH_TOKEN", body)
+        finally:
+            conn.close()
+
+        # Verify /boot.js rejects DNS rebinding Host and cross-site Sec-Fetch-Site
+        conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
+        try:
+            conn.putrequest("GET", "/boot.js", skip_host=True)
+            conn.putheader("Host", "attacker-rebind.example:8080")
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
+        try:
+            conn.request("GET", "/boot.js", headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()
+
+    def test_route_sandbox_disable_blocked_http_403(self):
+        tok = self._fetch_session_token()
+        self.srv.config["route"] = True
+        for payload in (
+            {"pref": "route", "val": "0"},
+            {"pref": "route", "val": "false"},
+            {"pref": "route", "val": False},
+            {"level": "safest", "pref": "route", "val": "0"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/config",
+                    body=json.dumps(payload),
+                    headers={"Content-Type": "application/json", "X-Mesh-Token": tok},
+                )
+                r = conn.getresponse()
+                body = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 403, f"Expected 403 for {payload}, got {r.status}")
+                self.assertEqual(
+                    body,
+                    {"error": "disabling network sandbox via HTTP API is prohibited"},
+                )
+                self.assertTrue(self.srv.config["route"])
+            finally:
+                conn.close()
+
+        # Verify mesh-run.sh fails closed when MESH_ROUTE=0 without MESH_ALLOW_UNSAFE_DIRECT_ROUTE=1
+        env = os.environ.copy()
+        env["MESH_ROUTE"] = "0"
+        env.pop("MESH_ALLOW_UNSAFE_DIRECT_ROUTE", None)
+        res = subprocess.run(
+            ["bash", os.path.join(ROOT, "mesh-run.sh"), "http://reg.i2p/", "tab1", "89"],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("MESH_ALLOW_UNSAFE_DIRECT_ROUTE=1", res.stderr)
+
+    def test_scrubber_blocks_symlinks_and_path_escape(self):
+        scrubber = load_mod("mesh_scrubber", "mesh-scrubber.py")
+        orig_src, orig_clean, orig_tmp = scrubber.SRC, scrubber.CLEAN, scrubber.TMP
+        try:
+            with tempfile.TemporaryDirectory() as base:
+                src_dir = os.path.join(base, "src")
+                clean_dir = os.path.join(base, "clean")
+                tmp_dir = os.path.join(base, "tmp")
+                outside_file = os.path.join(base, "secret.txt")
+                os.makedirs(src_dir, exist_ok=True)
+                with open(outside_file, "w", encoding="utf-8") as f:
+                    f.write("TOP-SECRET-DATA")
+
+                scrubber.SRC = src_dir
+                scrubber.CLEAN = clean_dir
+                scrubber.TMP = tmp_dir
+
+                # 1. Symlink pointing outside SRC must be rejected by both scrub_one and scan_once
+                ext_link = os.path.join(src_dir, "escape.txt")
+                os.symlink(outside_file, ext_link)
+                self.assertFalse(scrubber.scrub_one("escape.txt"))
+                self.assertFalse(os.path.exists(os.path.join(clean_dir, "escape.txt")))
+
+                # 2. Internal symlink pointing inside SRC must also be rejected
+                legit = os.path.join(src_dir, "ok.txt")
+                with open(legit, "w", encoding="utf-8") as f:
+                    f.write("safe note")
+                int_link = os.path.join(src_dir, "alias.txt")
+                os.symlink(legit, int_link)
+                self.assertFalse(scrubber.scrub_one("alias.txt"))
+                self.assertFalse(os.path.exists(os.path.join(clean_dir, "alias.txt")))
+
+                # 3. scan_once processes regular file and ignores/blocks symlinks
+                seen = {}
+                scrubber.scan_once(seen)
+                self.assertIn("ok.txt", seen)
+                self.assertNotIn("escape.txt", seen)
+                self.assertNotIn("alias.txt", seen)
+                self.assertTrue(os.path.isfile(os.path.join(clean_dir, "ok.txt")))
+                self.assertFalse(os.path.exists(os.path.join(clean_dir, "escape.txt")))
+                self.assertFalse(os.path.exists(os.path.join(clean_dir, "alias.txt")))
+
+                # 4. Replacing regular file with symlink causes scan_once to evict clean copy
+                os.remove(legit)
+                os.symlink(outside_file, legit)
+                scrubber.scan_once(seen)
+                self.assertFalse(os.path.exists(os.path.join(clean_dir, "ok.txt")))
+                self.assertNotIn("ok.txt", seen)
+        finally:
+            scrubber.SRC, scrubber.CLEAN, scrubber.TMP = orig_src, orig_clean, orig_tmp
+
+    def test_csrf_and_method_enforcement(self):
+        # 1. Fetch boot.js to extract session token
+        tok = self._fetch_session_token()
+        conn = http.client.HTTPConnection("127.0.0.1", self.c_port, timeout=5)
 
         # 2. Arbitrary directory / source file access blocked
         for secret_path in ("/server.py", "/.clean-share/secret.txt", "/mesh-prefs.json"):
